@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>AR Стрелялка</title>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#111;color:#fff;font-family:sans-serif;user-select:none;-webkit-user-select:none;touch-action:none}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#menu{position:fixed;inset:0;background:#111;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;z-index:5}
+input,button{font-size:18px;padding:12px;border-radius:10px;border:0;width:240px;box-sizing:border-box;text-align:center}
+#aim{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);font-size:44px;font-weight:200;text-shadow:0 0 4px #000}
+#aim.on{color:#f33}
+#fire{position:fixed;left:24px;bottom:calc(24px + env(safe-area-inset-bottom));width:96px;height:96px;border-radius:50%;background:rgba(220,40,40,.75);border:4px solid #fff;padding:0;display:flex;align-items:center;justify-content:center}
+#gun{position:fixed;right:0;bottom:0;width:38vmin;pointer-events:none;transition:transform .08s}
+#gun.kick{transform:translate(8px,14px) rotate(6deg)}
+#hud{position:fixed;left:12px;top:calc(12px + env(safe-area-inset-top));text-shadow:0 0 4px #000;line-height:1.6}
+#side{position:fixed;right:10px;top:calc(10px + env(safe-area-inset-top));display:flex;flex-direction:column;gap:6px}
+#side button{width:130px;font-size:14px;padding:8px}
+#flash{position:fixed;inset:0;background:red;opacity:0;pointer-events:none;transition:opacity .25s}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<div id="flash"></div>
+<div id="aim">+</div>
+<svg id="gun" viewBox="0 0 100 100"><path d="M10 18 L26 12 L86 52 L96 92 L70 98 L62 70 L48 66 Z" fill="#333" stroke="#aaa" stroke-width="2"/></svg>
+<div id="hud"></div>
+<div id="side"></div>
+<button id="fire" aria-label="Огонь"><svg width="44" height="44" viewBox="0 0 24 24" fill="#fff"><path d="M12 2c3 2 4 5 4 8v8H8v-8c0-3 1-6 4-8zM8 19h8v3H8z"/></svg></button>
+<div id="menu">
+<h2>AR Стрелялка</h2>
+<input id="name" placeholder="Твоё имя" maxlength="12">
+<input id="code" placeholder="Код комнаты" inputmode="numeric" maxlength="6">
+<button id="host">Создать комнату</button>
+<button id="join">Войти по коду</button>
+<div id="msg"></div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+let model,peer,conn,isHost=false,myId,room,target=null,person=false,seen=0,last=0,audio;
+let players={};const conns={};
+
+async function setup(){
+  audio=audio||new AudioContext();
+  if(!$('v').srcObject){
+    $('msg').textContent='Открываю камеру…';
+    $('v').srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+    await $('v').play();
+  }
+  if(!model){
+    $('msg').textContent='Загружаю распознавание…';
+    model=await cocoSsd.load({base:'lite_mobilenet_v2'});
+    detect();
+  }
+  $('msg').textContent='Подключаюсь…';
+}
+
+async function detect(){
+  try{
+    const v=$('v'),found=await model.detect(v,10,0.5);
+    const x=v.videoWidth/2,y=v.videoHeight/2;
+    person=found.some(o=>{
+      if(o.class!=='person')return false;
+      const [bx,by,w,h]=o.bbox;
+      return x>bx+w*.15&&x<bx+w*.85&&y>by&&y<by+h;
+    });
+    seen=Date.now();
+    $('aim').className=person?'on':'';
+  }catch(e){}
+  setTimeout(detect,60);
+}
+
+const myName=()=>$('name').value.trim()||'Игрок';
+const fail=e=>$('msg').textContent='Ошибка: '+(e.type||e.message||e);
+
+function sync(){
+  Object.values(conns).forEach(c=>c.send({t:'state',players}));
+  render();
+}
+
+function hit(from,to){
+  const a=players[from],b=players[to];
+  if(!a||!b||from===to||a.hp<=0||b.hp<=0)return;
+  b.hp=Math.max(0,b.hp-10);
+  if(b.hp===0)a.kills++;
+  sync();
+}
+
+let oldHp=100;
+function render(){
+  const me=players[myId];if(!me)return;
+  if(me.hp<oldHp){
+    $('flash').style.opacity=.5;setTimeout(()=>$('flash').style.opacity=0,200);
+    navigator.vibrate&&navigator.vibrate(150);
+  }
+  oldHp=me.hp;
+  const foes=Object.keys(players).filter(id=>id!==myId);
+  if(!foes.includes(target)||players[target].hp<=0)
+    target=foes.find(id=>players[id].hp>0)||null;
+  $('hud').textContent='';
+  const line=s=>{const d=document.createElement('div');d.textContent=s;$('hud').append(d)};
+  line('Комната: '+room);
+  line(me.hp>0?'❤️ '+me.hp:'💀 Ты выбыл');
+  foes.forEach(id=>line(players[id].name+': '+players[id].hp+' HP'));
+  if(!foes.length)line('Ждём друзей…');
+  $('side').textContent='';
+  const btn=(s,f)=>{const b=document.createElement('button');b.textContent=s;b.onclick=f;$('side').append(b)};
+  if(foes.length>1)foes.forEach(id=>btn((id===target?'🎯 ':'')+players[id].name,()=>{target=id;render()}));
+  if(isHost)btn('Новый раунд',()=>{Object.values(players).forEach(p=>p.hp=100);sync()});
+}
+
+$('host').onclick=async()=>{
+  try{
+    await setup();
+    room=String(Math.floor(1000+Math.random()*9000));
+    peer=new Peer('arshoot-'+room);
+    peer.on('error',fail);
+    peer.on('open',id=>{
+      isHost=true;myId=id;
+      players[id]={name:myName(),hp:100,kills:0};
+      $('menu').style.display='none';render();
+    });
+    peer.on('connection',c=>{
+      c.on('data',d=>{
+        if(d.t==='hello'){
+          if(Object.keys(players).length>=4)return c.close();
+          conns[c.peer]=c;
+          players[c.peer]={name:String(d.name).slice(0,12),hp:100,kills:0};
+          sync();
+        }
+        if(d.t==='hit')hit(c.peer,d.to);
+      });
+      c.on('close',()=>{delete conns[c.peer];delete players[c.peer];sync()});
+    });
+  }catch(e){fail(e)}
+};
+
+$('join').onclick=async()=>{
+  try{
+    room=$('code').value.trim();
+    if(!room)return $('msg').textContent='Введи код';
+    await setup();
+    peer=new Peer();
+    peer.on('error',fail);
+    peer.on('open',id=>{
+      myId=id;
+      conn=peer.connect('arshoot-'+room,{reliable:true});
+      conn.on('open',()=>conn.send({t:'hello',name:myName()}));
+      conn.on('data',d=>{
+        if(d.t==='state'){players=d.players;$('menu').style.display='none';render()}
+      });
+      conn.on('close',()=>{$('menu').style.display='flex';$('msg').textContent='Связь потеряна, обнови страницу'});
+    });
+  }catch(e){fail(e)}
+};
+
+function bang(){
+  const o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime;
+  o.type='sawtooth';o.frequency.setValueAtTime(180,t);o.frequency.exponentialRampToValueAtTime(40,t+.12);
+  g.gain.setValueAtTime(.4,t);g.gain.exponentialRampToValueAtTime(.01,t+.15);
+  o.connect(g).connect(audio.destination);o.start(t);o.stop(t+.15);
+}
+
+$('fire').onpointerdown=()=>{
+  const me=players[myId];
+  if(!me||me.hp<=0||Date.now()-last<400)return;
+  last=Date.now();bang();
+  $('gun').classList.add('kick');setTimeout(()=>$('gun').classList.remove('kick'),90);
+  if(!person||Date.now()-seen>600||!target)return;
+  $('aim').textContent='✖';setTimeout(()=>$('aim').textContent='+',150);
+  if(isHost)hit(myId,target);else conn.send({t:'hit',to:target});
+};
+</script>
+</body>
+</html>
